@@ -9,7 +9,7 @@ Answers one question that nothing else in the pSSID system can answer:
 ```bash
 ./pssid-probe-health              # human summary; exit 0 / 1 / 2
 ./pssid-probe-health --json       # machine readable
-./run-tests.sh                    # 63 tests
+./run-tests.sh                    # 67 tests
 ./demo.sh                         # simulated probes on a real filesystem
 ```
 
@@ -149,11 +149,11 @@ whether a server was up.
 
 ## Testing
 
-63 tests, standard library only.
+67 tests, standard library only.
 
 | Suite | Tests | Approach |
 |---|---|---|
-| `tests/test_checks.py` | 44 | in-memory `FakeEnvironment` — logic |
+| `tests/test_checks.py` | 48 | in-memory `FakeEnvironment` — logic |
 | `tests/test_integration.py` | 19 | real fixture filesystems via `--root` — the tool |
 
 Both layers earn their place. A fake that agreed with a buggy `exists()` would

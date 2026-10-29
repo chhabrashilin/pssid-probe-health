@@ -416,6 +416,47 @@ class TestDaemonAndInterfaces(unittest.TestCase):
         self.assertEqual(result.status, Status.WARN)
         self.assertEqual(result.evidence["unresolved"], ["$interface"])
 
+    @staticmethod
+    def group_config(group_data, host_data=None, regex=".*"):
+        """The GUI's default shape: batch on $ifacename, value from a group."""
+        cfg = make_config(interface="$ifacename")
+        cfg["hosts"][0]["data"] = host_data or {}
+        cfg["hosts"][0]["batches"] = []
+        cfg["host_groups"] = [{
+            "name": "all", "batches": ["batch_A"], "hosts": [],
+            "hosts_regex": [regex], "data": group_data,
+        }]
+        return cfg
+
+    def test_placeholder_resolved_from_group_metadata(self):
+        cfg = self.group_config({"ifacename": "wlan0"})
+        env = env_with_config(cfg)
+        self.assertEqual(checks.check_interfaces(env, cfg).status, Status.OK)
+
+    def test_group_resolved_interface_must_exist(self):
+        cfg = self.group_config({"ifacename": "wlan9"})
+        env = env_with_config(cfg)
+        result = checks.check_interfaces(env, cfg)
+        self.assertEqual(result.status, Status.CRITICAL)
+        self.assertEqual(result.evidence["missing"], ["wlan9"])
+
+    def test_host_metadata_wins_over_group(self):
+        """The daemon adds host data before group data; the first key wins."""
+        cfg = self.group_config({"ifacename": "wlan9"}, host_data={"ifacename": "wlan0"})
+        env = env_with_config(cfg)
+        self.assertEqual(checks.check_interfaces(env, cfg).status, Status.OK)
+
+    def test_unmatched_group_supplies_no_metadata(self):
+        cfg = self.group_config({"ifacename": "wlan0"}, regex="^other-")
+        cfg["host_groups"].append({
+            "name": "mine", "batches": ["batch_A"], "hosts": ["probe-1"],
+            "hosts_regex": [], "data": {},
+        })
+        env = env_with_config(cfg)
+        result = checks.check_interfaces(env, cfg)
+        self.assertEqual(result.status, Status.WARN)
+        self.assertEqual(result.evidence["unresolved"], ["$ifacename"])
+
 
 class TestCredmgrSync(unittest.TestCase):
     def test_etag_marks_a_profile_as_managed(self):

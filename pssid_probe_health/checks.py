@@ -238,6 +238,52 @@ def resolve_batches(config: dict[str, Any], hostname: str) -> tuple[set[str], bo
     return batches, True
 
 
+def resolve_metadata(config: dict[str, Any], hostname: str) -> dict[str, Any]:
+    """
+    The metadata the daemon substitutes into this probe's batches.
+
+    Mirrors ``add_metadata`` as ``process_gui_conf`` calls it: the host's own
+    ``data`` first, then the ``data`` of every group the host belongs to, in
+    config order. The first definition of a key wins.
+    """
+    metadata: dict[str, Any] = {}
+
+    def add(data: Any) -> None:
+        if isinstance(data, dict):
+            for key, value in data.items():
+                metadata.setdefault(key, value)
+
+    matched = False
+    for host in config.get("hosts", []):
+        if host.get("name") == hostname:
+            matched = True
+            add(host.get("data"))
+    if not matched:
+        return metadata
+
+    for group in config.get("host_groups", []):
+        if hostname in group.get("hosts", []) or find_matching_regex(
+            group.get("hosts_regex", []), hostname
+        ):
+            add(group.get("data"))
+    return metadata
+
+
+def substitute(value: Any, metadata: dict[str, Any]) -> Any:
+    """
+    Mirrors the daemon's ``variable_substitution`` for one value: a string
+    containing ``$`` is replaced WHOLE by the value of any metadata key that
+    occurs in it. Whatever still contains ``$`` afterwards is unresolved.
+    """
+    if not isinstance(value, str) or "$" not in value:
+        return value
+    result = value
+    for key, replacement in metadata.items():
+        if key in value:
+            result = replacement
+    return result
+
+
 def resolve_expected_profiles(config: dict[str, Any], hostname: str) -> set[str]:
     """Every SSID profile named by a batch this probe is supposed to run."""
     batch_names, matched = resolve_batches(config, hostname)
@@ -439,8 +485,9 @@ def check_interfaces(env: Environment, config: dict[str, Any] | None) -> CheckRe
     """
     Every interface the probe's batches test on must exist.
 
-    ``test_interface`` may still be an unresolved ``$placeholder`` when host
-    metadata is missing; that is reported rather than treated as a device name.
+    ``test_interface`` is usually a ``$placeholder`` such as ``$ifacename``,
+    resolved from host or group metadata exactly as the daemon resolves it. One
+    that no metadata resolves is reported rather than treated as a device name.
     """
     if config is None:
         return CheckResult(
@@ -458,8 +505,9 @@ def check_interfaces(env: Environment, config: dict[str, Any] | None) -> CheckRe
         )
 
     by_name = {b.get("name"): b for b in config.get("batches", [])}
+    metadata = resolve_metadata(config, env.hostname)
     wanted = {
-        by_name[n].get("test_interface")
+        substitute(by_name[n].get("test_interface"), metadata)
         for n in batch_names
         if n in by_name and by_name[n].get("test_interface")
     }
@@ -474,7 +522,7 @@ def check_interfaces(env: Environment, config: dict[str, Any] | None) -> CheckRe
             summary=f"unresolved interface placeholder(s): {', '.join(unresolved)}",
             evidence={"unresolved": unresolved, "concrete": concrete},
             remedy=(
-                "The batch uses a $variable with no matching host metadata. The "
+                "The batch uses a $variable with no matching host or group metadata. The "
                 "daemon marks such a batch invalid and will not run it."
             ),
         )

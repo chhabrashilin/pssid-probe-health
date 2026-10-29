@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `interfaces` resolves `$placeholders` in `test_interface` from host and
+  group metadata the way the daemon does (host `data` first, then each matched
+  group's, first key wins). Before, every probe on the GUI's default
+  `$ifacename` + group-data setup got a false "unresolved placeholder" warning.
+
 ## [0.1.0] - 2026-10-21
 
 First release as a standalone repository. Previously developed under
