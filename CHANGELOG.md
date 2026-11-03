@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `daemon.status` reads what pssid-daemon 2.0+ publishes in
+  `/run/pssid/status.json`. It warns when the probe refused a delivered config,
+  when the config on disk is not adopted yet (its digest differs from the one
+  the daemon runs), when the daemon's status stops updating, when some batches
+  cannot run, and when a target has failed three times in a row; it is critical
+  when the daemon runs no batch at all. It does not apply to an older daemon,
+  which publishes no status, so those probes report as before.
+- A check may return None when it does not apply to a probe.
+
 ### Fixed
 
 - `interfaces` resolves `$placeholders` in `test_interface` from host and

@@ -41,7 +41,8 @@ def run_checks(env: Environment) -> HealthReport:
                 summary=f"check raised {type(exc).__name__}: {exc}",
                 remedy="This is a bug in the health reporter, not necessarily in the probe.",
             )
-        report.add(result)
+        if result is not None:  # None: the check does not apply to this probe
+            report.add(result)
 
     return report
 

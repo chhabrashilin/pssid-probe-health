@@ -60,6 +60,9 @@ class FakeEnvironment(Environment):
             raise FileNotFoundError(2, "No such file or directory", path)
         return self.files[path]
 
+    def read_bytes(self, path: str) -> bytes:
+        return self.read_text(path).encode("utf-8")
+
     def stat(self, path: str):
         if path in self.stats:
             return self.stats[path]
@@ -525,7 +528,8 @@ class TestFullReport(unittest.TestCase):
         finally:
             checks.ALL_CHECKS[4] = ("daemon.running", original, False)
 
-        self.assertEqual(len(report.checks), len(checks.ALL_CHECKS))
+        # daemon.status does not apply here (no status file); every other check reports.
+        self.assertEqual(len(report.checks), len(checks.ALL_CHECKS) - 1)
         failed = [c for c in report.checks if c.name == "daemon.running"][0]
         self.assertEqual(failed.status, Status.UNKNOWN)
         self.assertIn("RuntimeError", failed.summary)
@@ -550,6 +554,84 @@ class TestFullReport(unittest.TestCase):
         text = run_checks(env).to_text()
         self.assertIn("NOT TESTING", text)
         self.assertIn("eduroam", text)
+
+
+class TestDaemonStatus(unittest.TestCase):
+    """The daemon's own status.json (pssid-daemon 2.0+)."""
+
+    NOW = datetime.datetime(2026, 10, 29, 14, 31, tzinfo=datetime.timezone.utc)
+
+    def env(self, status=None, config_text='{"hosts": []}', **status_overrides):
+        import hashlib
+
+        files = {checks.DEFAULT_CONFIG_PATH: config_text}
+        if status is not False:
+            doc = {
+                "daemon": {"version": "2.0.0", "activity": "idle: next run batch_A at 14:32:07"},
+                "updated_at": "2026-10-29T14:30:00+00:00",
+                "config": {"digest": hashlib.sha256(config_text.encode()).hexdigest(), "batches": ["batch_A"],
+                           "errors": [], "rejected": None},
+                "targets": {"batch_A/eduroam/ssid": {"batch": "batch_A", "ssid_profile": "eduroam", "target": {"kind": "ssid"},
+                                                     "outcome": "ok", "consecutive_failures": 0}},
+            }
+            doc.update(status_overrides)
+            files[checks.DAEMON_STATUS_PATH] = status if isinstance(status, str) else json.dumps(doc)
+        return FakeEnvironment(files=files, now=self.NOW)
+
+    def check(self, env):
+        return checks.check_daemon_status(env)
+
+    def test_does_not_apply_to_an_older_daemon(self):
+        self.assertIsNone(self.check(self.env(status=False)))
+        names = [c.name for c in run_checks(self.env(status=False)).checks]
+        self.assertNotIn("daemon.status", names)
+
+    def test_unreadable_status_is_unknown(self):
+        self.assertEqual(self.check(self.env(status="{broken")).status, Status.UNKNOWN)
+
+    def test_healthy(self):
+        result = self.check(self.env())
+        self.assertEqual(result.status, Status.OK, result.summary)
+        self.assertIn("last attempts: 1 ok, 0 failed", result.summary)
+
+    def test_delivered_but_not_adopted(self):
+        env = self.env()
+        env.files[checks.DEFAULT_CONFIG_PATH] = '{"hosts": ["new"]}'
+        result = self.check(env)
+        self.assertEqual(result.status, Status.WARN)
+        self.assertIn("not adopted yet", result.summary)
+
+    def test_refused_config(self):
+        env = self.env()
+        env_doc = json.loads(env.files[checks.DAEMON_STATUS_PATH])
+        env_doc["config"]["rejected"] = {"digest": "f00", "errors": ["batch 'b' > job 'j': is not defined"]}
+        env.files[checks.DAEMON_STATUS_PATH] = json.dumps(env_doc)
+        result = self.check(env)
+        self.assertEqual(result.status, Status.WARN)
+        self.assertIn("refused the delivered config: batch 'b' > job 'j': is not defined", result.summary)
+
+    def test_runs_nothing_is_critical(self):
+        env = self.env()
+        doc = json.loads(env.files[checks.DAEMON_STATUS_PATH])
+        doc["config"].update(batches=[], errors=["hosts: no entry is named 'probe-9'"])
+        env.files[checks.DAEMON_STATUS_PATH] = json.dumps(doc)
+        result = self.check(env)
+        self.assertEqual(result.status, Status.CRITICAL)
+        self.assertIn("no entry is named 'probe-9'", result.summary)
+
+    def test_stale_status(self):
+        result = self.check(self.env(updated_at="2026-10-29T14:00:00+00:00"))
+        self.assertEqual(result.status, Status.WARN)
+        self.assertIn("31 minutes old", result.summary)
+
+    def test_a_target_failing_again_and_again(self):
+        failing = {"batch": "batch_A", "ssid_profile": "eduroam", "target": {"kind": "band", "band": "5"},
+                   "outcome": "failed", "consecutive_failures": 4, "failed_stage": "authenticate",
+                   "reason": "802.1X/EAP authentication failed: RADIUS rejected the credentials"}
+        result = self.check(self.env(targets={"batch_A/eduroam/5 GHz": failing}))
+        self.assertEqual(result.status, Status.WARN)
+        self.assertIn("eduroam (5 GHz) failed 4 times in a row at authenticate", result.summary)
+        self.assertIn("--run batch_A", result.remedy)
 
 
 if __name__ == "__main__":

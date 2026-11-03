@@ -9,6 +9,7 @@ and this whole project exists because the daemon is *not* written that way.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -64,6 +65,10 @@ class Environment:
 
     def read_text(self, path: str) -> str:
         with open(self.resolve(path), "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def read_bytes(self, path: str) -> bytes:
+        with open(self.resolve(path), "rb") as fh:
             return fh.read()
 
     def stat(self, path: str) -> os.stat_result:
@@ -588,13 +593,130 @@ def check_credmgr_sync(env: Environment, config: dict[str, Any] | None) -> Check
     )
 
 
+# ---------------------------------------------------------------------------
+# The daemon's own view (pssid-daemon 2.0 and later)
+# ---------------------------------------------------------------------------
+
+#: Where pssid-daemon 2.0+ publishes what it is doing.
+DAEMON_STATUS_PATH = "/run/pssid/status.json"
+#: The daemon rewrites its status at least every minute while it is idle.
+STATUS_STALE_AFTER = datetime.timedelta(minutes=5)
+#: Failed attempts in a row before a target is worth a warning.
+FAILING_AFTER = 3
+
+
+def check_daemon_status(env: Environment) -> CheckResult | None:
+    """
+    What the daemon itself says: which config it adopted, which it refused,
+    and how its last attempt on every target went.
+
+    This is the only check that can tell "delivered" from "adopted": it
+    compares the digest of the config on disk with the one the daemon runs.
+
+    Returns None (does not apply) when there is no status file: a running
+    2.0+ daemon always writes one, so its absence means an older daemon, and a
+    daemon that is not running is already ``daemon.running``'s finding.
+    """
+    if not env.exists(DAEMON_STATUS_PATH):
+        return None
+    try:
+        status = json.loads(env.read_text(DAEMON_STATUS_PATH))
+        config = status.get("config") or {}
+        targets = list((status.get("targets") or {}).values())
+    except (OSError, ValueError, AttributeError) as exc:
+        return CheckResult(name="daemon.status", status=Status.UNKNOWN, summary=f"cannot read the daemon's status: {exc}")
+
+    running = config.get("digest")
+    evidence = {
+        "daemon_version": (status.get("daemon") or {}).get("version"),
+        "activity": (status.get("daemon") or {}).get("activity"),
+        "updated_at": status.get("updated_at"),
+        "running_config": running,
+        "batches": config.get("batches"),
+    }
+    findings: list[tuple[Status, str, str]] = []
+
+    if not config.get("batches"):
+        reason = (config.get("errors") or ["no batch is assigned to this probe"])[0]
+        findings.append((Status.CRITICAL, f"the daemon runs no batches: {reason}",
+                         "Fix the config in the GUI and provision again; pssid-daemon.py --validate lists every problem."))
+    elif config.get("errors"):
+        findings.append((Status.WARN, f"{len(config['errors'])} config problem(s) keep some batches from running: {config['errors'][0]}",
+                         "pssid-daemon.py --validate lists every problem."))
+
+    refused = config.get("rejected")
+    on_disk = _digest(env, env.config_path)
+    if refused:
+        evidence["refused_config"] = refused.get("digest")
+        first = (refused.get("errors") or ["see the daemon's log"])[0]
+        findings.append((Status.WARN, f"the probe refused the delivered config: {first}; it still runs {str(running)[:12]}",
+                         "Fix the config in the GUI and provision again."))
+    elif on_disk and running and on_disk != running:
+        evidence["config_on_disk"] = on_disk
+        findings.append((Status.WARN, "the config on disk is not adopted yet (the daemon adopts it between runs)",
+                         "Wait for the current run to end, or: systemctl reload pssid-daemon"))
+
+    age = _age(env, status.get("updated_at"))
+    if age is not None and age > STATUS_STALE_AFTER:
+        findings.append((Status.WARN, f"the daemon's status is {int(age.total_seconds() // 60)} minutes old; it may be stuck",
+                         "systemctl status pssid-daemon; journalctl -u pssid-daemon -n 50"))
+
+    failing = [t for t in targets if t.get("outcome") == "failed" and t.get("consecutive_failures", 0) >= FAILING_AFTER]
+    for target in failing:
+        label = target.get("ssid_profile", "?")
+        kind = (target.get("target") or {}).get("kind")
+        if kind == "band":
+            label += f" ({target['target'].get('band')} GHz)"
+        elif kind == "bssid":
+            label += f" ({target['target'].get('bssid')})"
+        findings.append((Status.WARN,
+                         f"{label} failed {target['consecutive_failures']} times in a row at {target.get('failed_stage')}: {target.get('reason')}",
+                         f"pssid-daemon.py --run {target.get('batch')} shows each stage as it happens."))
+    evidence["targets"] = {"ok": sum(1 for t in targets if t.get("outcome") == "ok"),
+                           "failed": sum(1 for t in targets if t.get("outcome") == "failed")}
+
+    if findings:
+        worst = max(status for status, _, _ in findings)
+        first = [f for f in findings if f[0] == worst][0]
+        summary = first[1] + (f" (+{len(findings) - 1} more)" if len(findings) > 1 else "")
+        evidence["findings"] = [text for _, text, _ in findings]
+        return CheckResult(name="daemon.status", status=worst, summary=summary, evidence=evidence, remedy=first[2])
+
+    counts = evidence["targets"]
+    return CheckResult(
+        name="daemon.status",
+        status=Status.OK,
+        summary=f"running config {str(running)[:12]}; last attempts: {counts['ok']} ok, {counts['failed']} failed",
+        evidence=evidence,
+    )
+
+
+def _digest(env: Environment, path: str) -> str | None:
+    try:
+        return hashlib.sha256(env.read_bytes(path)).hexdigest()
+    except OSError:
+        return None
+
+
+def _age(env: Environment, stamp: Any) -> datetime.timedelta | None:
+    try:
+        when = datetime.datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    return env.now() - when
+
+
 #: Registry used by the CLI. Checks needing the parsed config take it second.
-ALL_CHECKS: list[tuple[str, Callable[..., CheckResult], bool]] = [
+#: A check returns None when it does not apply to this probe.
+ALL_CHECKS: list[tuple[str, Callable[..., CheckResult | None], bool]] = [
     ("config.present", check_config_present, False),
     ("config.age", check_config_age, False),
     ("host.known", check_host_known, True),
     ("wpa.configs", check_wpa_configs, True),
     ("daemon.running", check_daemon_running, False),
+    ("daemon.status", check_daemon_status, False),
     ("interfaces", check_interfaces, True),
     ("credmgr.sync", check_credmgr_sync, True),
 ]
