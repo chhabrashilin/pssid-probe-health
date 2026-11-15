@@ -460,6 +460,28 @@ class TestDaemonAndInterfaces(unittest.TestCase):
         self.assertEqual(result.status, Status.WARN)
         self.assertEqual(result.evidence["unresolved"], ["$ifacename"])
 
+    def test_a_key_that_is_part_of_another_does_not_supply_the_value(self):
+        """`name` occurs in `$ifacename` as text; only `ifacename` may resolve it."""
+        for data in ({"ifacename": "wlan0", "name": "probe-1"}, {"name": "probe-1", "ifacename": "wlan0"}):
+            cfg = self.group_config(data)
+            env = env_with_config(cfg)
+            result = checks.check_interfaces(env, cfg)
+            self.assertEqual((result.status, result.evidence["expected"]), (Status.OK, ["wlan0"]), data)
+
+    def test_reference_inside_a_longer_name_is_interpolated(self):
+        cfg = self.group_config({"radio": "wlan"})
+        cfg["batches"][0]["test_interface"] = "$radio-0"
+        env = env_with_config(cfg)
+        result = checks.check_interfaces(env, cfg)
+        self.assertEqual(result.evidence, {"expected": ["wlan-0"], "missing": ["wlan-0"]})
+
+    def test_group_fields_that_are_not_lists_are_ignored(self):
+        """A bare string is not searched as text, and null does not raise."""
+        cfg = self.group_config({"ifacename": "wlan0"})
+        cfg["host_groups"][0].update(hosts="probe-10", hosts_regex=None)
+        self.assertEqual(checks.resolve_batches(cfg, "probe-1"), (set(), True))
+        self.assertEqual(checks.resolve_metadata(cfg, "probe-1"), {})
+
 
 class TestCredmgrSync(unittest.TestCase):
     def test_etag_marks_a_profile_as_managed(self):

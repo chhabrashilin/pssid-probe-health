@@ -228,19 +228,34 @@ def resolve_batches(config: dict[str, Any], hostname: str) -> tuple[set[str], bo
     for host in config.get("hosts", []):
         if host.get("name") == hostname:
             matched = True
-            batches.update(host.get("batches", []))
+            batches.update(_listed(host.get("batches")))
 
     if not matched:
         return set(), False
 
     for group in config.get("host_groups", []):
-        in_group = hostname in group.get("hosts", []) or find_matching_regex(
-            group.get("hosts_regex", []), hostname
-        )
-        if in_group:
-            batches.update(group.get("batches", []))
+        if in_group(group, hostname):
+            batches.update(_listed(group.get("batches")))
 
     return batches, True
+
+
+def in_group(group: dict[str, Any], hostname: str) -> bool:
+    """Whether ``hostname`` belongs to ``group``, by name or by regex."""
+    return hostname in _listed(group.get("hosts")) or find_matching_regex(
+        _listed(group.get("hosts_regex")), hostname
+    )
+
+
+def _listed(value: Any) -> list[Any]:
+    """
+    ``value`` if it is a list, otherwise nothing.
+
+    The daemon ignores a ``hosts``, ``hosts_regex`` or ``batches`` that is not
+    a list. Searching a bare string instead would match by substring
+    (``"probe-10"`` contains ``probe-1``), and ``null`` would raise.
+    """
+    return value if isinstance(value, list) else []
 
 
 def resolve_metadata(config: dict[str, Any], hostname: str) -> dict[str, Any]:
@@ -267,26 +282,39 @@ def resolve_metadata(config: dict[str, Any], hostname: str) -> dict[str, Any]:
         return metadata
 
     for group in config.get("host_groups", []):
-        if hostname in group.get("hosts", []) or find_matching_regex(
-            group.get("hosts_regex", []), hostname
-        ):
+        if in_group(group, hostname):
             add(group.get("data"))
     return metadata
 
 
+#: ``$key``, where key is what the GUI allows as a metadata key.
+_REFERENCE = re.compile(r"\$([A-Za-z0-9_]+)")
+
+
 def substitute(value: Any, metadata: dict[str, Any]) -> Any:
     """
-    Mirrors the daemon's ``variable_substitution`` for one value: a string
-    containing ``$`` is replaced WHOLE by the value of any metadata key that
-    occurs in it. Whatever still contains ``$`` afterwards is unresolved.
+    Resolve ``$key`` references in one value the way pssid-daemon does.
+
+    A reference is ``$`` followed by letters, digits and underscores. A string
+    that is exactly one reference takes the metadata value as it is; a
+    reference inside a longer string is interpolated. A key with no metadata is
+    left in place, so whatever still contains ``$`` afterwards is unresolved.
+
+    The earlier rule (replace the whole string with the value of any key that
+    occurs in it as text) gave the wrong answer when one key is part of
+    another: with ``name`` and ``ifacename`` both defined, ``$ifacename``
+    could come back as the host's name, and the check then reported a missing
+    interface that the daemon never uses.
     """
     if not isinstance(value, str) or "$" not in value:
         return value
-    result = value
-    for key, replacement in metadata.items():
-        if key in value:
-            result = replacement
-    return result
+    whole = _REFERENCE.fullmatch(value)
+    if whole:
+        return metadata.get(whole.group(1), value)
+    return _REFERENCE.sub(
+        lambda match: str(metadata[match.group(1)]) if match.group(1) in metadata else match.group(0),
+        value,
+    )
 
 
 def resolve_expected_profiles(config: dict[str, Any], hostname: str) -> set[str]:

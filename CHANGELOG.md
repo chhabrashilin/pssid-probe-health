@@ -19,6 +19,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `$placeholders` are resolved with the daemon's rule: a reference is `$`
+  followed by letters, digits and underscores, and is replaced only by the
+  metadata key of exactly that name. Before, a key that was part of another
+  (`name` inside `$ifacename`) could supply the value, so `interfaces` could
+  report a missing interface the daemon never uses.
+- A host group whose `hosts`, `hosts_regex` or `batches` is not a list is
+  ignored for that field, as the daemon does. Before, a bare string was
+  searched as text (`"probe-10"` matched probe-1) and `null` made the check
+  raise.
 - `interfaces` resolves `$placeholders` in `test_interface` from host and
   group metadata the way the daemon does (host `data` first, then each matched
   group's, first key wins). Before, every probe on the GUI's default
